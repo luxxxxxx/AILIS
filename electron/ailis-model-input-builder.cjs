@@ -17,6 +17,7 @@ const {
 } = require('./ailis-agent-object-model.cjs');
 const { dropTrailingDuplicateUserMessage } = require('./ailis-message-history.cjs');
 const { appendPermissionsUpdate } = require('./ailis-permissions-instructions.cjs');
+const { markContextSource } = require('./ailis-context-sources.cjs');
 
 function textContent(text = '') {
     const normalized = normalizeText(text);
@@ -181,14 +182,15 @@ function buildMemoryDeveloperMessage(memoryContext = '') {
               text,
               '</memory_context>'
           ].join('\n');
-    return responseMessage('developer', wrapped);
+    return markContextSource(responseMessage('developer', wrapped), 'memory_snapshot');
 }
 
 function buildContextMessage({
     fileAttachments = [],
     runtimeEnvironment = null,
     capabilityCatalog = null,
-    externalToolExposure = null
+    externalToolExposure = null,
+    sourceTurnId = ''
 } = {}) {
     const context = {};
     if (Array.isArray(fileAttachments) && fileAttachments.length) {
@@ -210,7 +212,14 @@ function buildContextMessage({
         type: 'context',
         ...context
     }, '{}'));
-    return ResponseItem.message({ role: 'developer', content });
+    return markContextSource(
+        ResponseItem.message({ role: 'developer', content }),
+        'context_envelope',
+        {
+            categories: Object.keys(context),
+            ...(sourceTurnId ? { turnId: sourceTurnId } : {})
+        }
+    );
 }
 
 function modelImageContent(modelImageAttachments = []) {
@@ -246,6 +255,7 @@ function buildModelInput({
     toolOutputChars = 24000,
     messageHistoryMaxItems = 6,
     ephemeralDeveloperMessage = '',
+    contextSourceTurnId = '',
     suppressCurrentUserMessage = false
 } = {}) {
     const history = buildModelInputContextManager({
@@ -262,6 +272,7 @@ function buildModelInput({
         toolOutputChars,
         messageHistoryMaxItems,
         ephemeralDeveloperMessage,
+        contextSourceTurnId,
         suppressCurrentUserMessage
     });
     return history.forPrompt({ inputModalities });
@@ -281,6 +292,7 @@ function buildModelInputContextManager({
     toolOutputChars = 24000,
     messageHistoryMaxItems = 6,
     ephemeralDeveloperMessage = '',
+    contextSourceTurnId = '',
     suppressCurrentUserMessage = false
 } = {}) {
     const history = new ContextManager({ toolOutputChars });
@@ -296,7 +308,8 @@ function buildModelInputContextManager({
         fileAttachments,
         runtimeEnvironment,
         capabilityCatalog,
-        externalToolExposure
+        externalToolExposure,
+        sourceTurnId: contextSourceTurnId
     });
     if (contextMessage) {
         history.recordItems([contextMessage]);
@@ -318,7 +331,9 @@ function buildModelInputContextManager({
     }
     const developerMessage = responseMessage('developer', ephemeralDeveloperMessage);
     if (developerMessage) {
-        history.recordItems([developerMessage]);
+        history.recordItems([markContextSource(developerMessage, 'ephemeral_developer', {
+            ...(contextSourceTurnId ? { turnId: contextSourceTurnId } : {})
+        })]);
     }
     for (const [index, toolOutput] of (Array.isArray(toolOutputs) ? toolOutputs : []).entries()) {
         history.recordItems(toolOutputToModelInputItems(toolOutput, index, { toolOutputChars }));

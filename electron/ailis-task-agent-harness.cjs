@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const { randomUUID } = require('crypto');
+const { markContextSource } = require('./ailis-context-sources.cjs');
 
 const TASK_HARNESS_STATE_VERSION = 3;
 const TASK_RESULT_SCHEMA = 'ailis.task_result.v1';
@@ -323,12 +324,14 @@ function sanitizeContextCheckpoint(checkpoint = null) {
         if (item?.type !== 'message' || !Array.isArray(item.content)) {
             return item;
         }
+        let hasCheckpoint = false;
         const content = item.content.map((part) => {
             const text = typeof part?.text === 'string' ? part.text : '';
             const match = text.match(/<ailis_(context|session)_checkpoint>\s*([\s\S]*?)\s*<\/ailis_\1_checkpoint>/i);
             if (!match) {
                 return part;
             }
+            hasCheckpoint = true;
             try {
                 const prior = JSON.parse(match[2]);
                 const priorTaskState = prior.taskState && typeof prior.taskState === 'object'
@@ -378,7 +381,13 @@ function sanitizeContextCheckpoint(checkpoint = null) {
                 return part;
             }
         });
-        return { ...item, role: item.role === 'user' ? 'developer' : item.role, content };
+        const normalizedItem = { ...item, role: item.role === 'user' ? 'developer' : item.role, content };
+        return hasCheckpoint
+            ? markContextSource(normalizedItem, 'session_checkpoint', {
+                  schema: 'ailis.session_context_checkpoint.v2',
+                  valid: true
+              })
+            : normalizedItem;
     });
     return sanitized;
 }

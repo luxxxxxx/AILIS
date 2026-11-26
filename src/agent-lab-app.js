@@ -201,12 +201,23 @@ function buildFindings(current = analysis) {
 function renderMetrics() {
     clear(elements.metrics);
     const summary = analysis?.summary || {};
+    const hasMeasuredUsage = (analysis?.llmCalls || []).some((call) => {
+        const usage = call?.usage || {};
+
+        return ['promptTokens', 'completionTokens', 'totalTokens'].some((key) =>
+            usage[key] !== null &&
+            usage[key] !== undefined &&
+            Number.isFinite(Number(usage[key]))
+        );
+    });
     const metrics = [
         ['状态', summary.status || analysis?.status || '-'],
         ['总耗时', formatDuration(summary.durationMs)],
         ['轮次', String(summary.rounds ?? 0)],
         ['上下文 Token', formatTokens(summary.totalContextTokens)],
-        ['LLM Token', formatTokens(summary.usage?.totalTokens)],
+        ['LLM Token', hasMeasuredUsage ? formatTokens(summary.usage?.totalTokens) : '-'],
+        ['输入 Token', hasMeasuredUsage ? formatTokens(summary.usage?.promptTokens) : '-'],
+        ['输出 Token', hasMeasuredUsage ? formatTokens(summary.usage?.completionTokens) : '-'],
         ['工具调用', String(summary.toolCalls ?? 0)]
     ];
     metrics.forEach(([label, value]) => {
@@ -240,29 +251,70 @@ function renderRuns() {
     });
 }
 
+
 function renderDiagnostics() {
     clear(elements.findings);
     clear(elements.timeline);
+
     buildFindings().forEach((finding, index) => {
-        const node = append(elements.findings, `finding ${index === 0 ? 'medium' : 'low'}`, finding);
+        const node = append(
+            elements.findings,
+            `finding ${index === 0 ? 'medium' : 'low'}`,
+            finding
+        );
         node.title = finding;
     });
-    const items = Array.isArray(analysis?.timeline) ? analysis.timeline.slice(-16) : [];
+
+    // 不再限制最后 16 条，展示全部时间线事件
+    const items = Array.isArray(analysis?.timeline)
+        ? analysis.timeline
+        : [];
+
     if (!items.length) {
         elements.timeline?.appendChild(createEmpty('暂无时间线。'));
         return;
     }
-    items.forEach((entry) => {
-        const severity = entry.ok === false ? 'high' : entry.kind === 'tool' ? 'medium' : 'low';
-        const line = [
-            entry.title || entry.type,
-            entry.status ? `状态 ${entry.status}` : '',
-            entry.durationMs ? `耗时 ${formatDuration(entry.durationMs)}` : '',
-            entry.preview ? compact(entry.preview, 120) : ''
+
+    items.forEach((entry, index) => {
+        const severity = entry.ok === false
+            ? 'high'
+            : entry.kind === 'tool'
+                ? 'medium'
+                : 'low';
+
+        const details = document.createElement('details');
+        details.className = `finding ${severity} timeline-entry`;
+        details.open = false;
+
+        const summary = document.createElement('summary');
+        summary.className = 'timeline-summary';
+
+        const title = [
+            `#${index + 1}`,
+            entry.title || entry.type || '未知事件',
+            entry.status ? `状态：${entry.status}` : '',
+            entry.durationMs
+                ? `耗时：${formatDuration(entry.durationMs)}`
+                : ''
         ].filter(Boolean).join(' · ');
-        append(elements.timeline, `finding ${severity}`, line);
+
+        summary.textContent = title;
+
+        const payload = document.createElement('pre');
+        payload.className = 'timeline-payload';
+
+        try {
+            payload.textContent = JSON.stringify(entry, null, 2);
+        } catch (error) {
+            payload.textContent = String(entry);
+        }
+
+        details.appendChild(summary);
+        details.appendChild(payload);
+        elements.timeline?.appendChild(details);
     });
 }
+
 
 function renderRoundList() {
     clear(elements.roundList);

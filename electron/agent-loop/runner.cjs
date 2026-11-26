@@ -77,6 +77,7 @@ const {
     buildToolContext: buildTurnToolContext
 } = require('../ailis-turn-context.cjs');
 const { appendPermissionsUpdate } = require('../ailis-permissions-instructions.cjs');
+const { markContextSource } = require('../ailis-context-sources.cjs');
 const {
     executeToolStep
 } = require('../ailis-tool-executor.cjs');
@@ -90,6 +91,9 @@ const {
 const {
     resolveCodexNativeInstructions
 } = require('../codex-native-instructions.cjs');
+const {
+    buildOllamaNormalInstructions
+} = require('../ailis-ollama-instructions.cjs');
 const {
     createExecToolSpec,
     createExecWaitToolSpec
@@ -5196,7 +5200,8 @@ function isTerminalAgentDecisionFailure(decision = {}) {
         status === 'codex_usage_limited' ||
         status === 'codex_app_server_exited' ||
         status === 'codex_app_server_protocol_error' ||
-        status === 'invalid_codex_bridge_input'
+        status === 'invalid_codex_bridge_input' ||
+        status === 'ollama_input_budget_exceeded'
     ) {
         return true;
     }
@@ -5229,6 +5234,15 @@ function describeTerminalAgentDecisionFailure(decision = {}) {
             source: 'llm_decision_aborted',
             nextAction: '用户中断后可从当前任务重新开始',
             displayText: error || '模型决策调用已被中断。'
+        };
+    }
+    if (status === 'ollama_input_budget_exceeded') {
+        return {
+            status: 'context_budget_exceeded',
+            intent: 'ollama_input_budget_exceeded',
+            source: 'ollama_input_budget_exceeded',
+            nextAction: '缩短当前上下文或清理过期 developer 快照后重试',
+            displayText: `Ollama 普通请求超过安全输入预算，未截断也未发送：${error}`
         };
     }
     if (
@@ -6848,7 +6862,10 @@ function appendRuntimeEnvironmentUpdate(contextManager, runtimeEnvironment = nul
         type: previous ? 'runtime_environment_update' : 'runtime_environment',
         runtime_environment: canonicalJsonValue(runtimeEnvironment)
     };
-    contextManager.recordItems([responseMessage('developer', JSON.stringify(payload))]);
+    contextManager.recordItems([markContextSource(
+        responseMessage('developer', JSON.stringify(payload)),
+        'runtime_environment_snapshot'
+    )]);
     return { appended: true, mode: 'append' };
 }
 
@@ -7007,7 +7024,15 @@ function buildLlmAgentDirectToolPrompt({
         'Never mention TaskAgent, subagent, worker, handoff, capsule, or internal orchestration to the user.',
         'Only call tools present in the current tools array. Do not mention tool schemas, runtime state, prompt rules, or orchestration details in an ordinary conversational reply.'
     ];
-    const instructions = unifiedMode
+    const instructions = normalizeText(provider).toLowerCase() === 'ollama'
+        ? buildOllamaNormalInstructions({
+              contextMode: unifiedMode ? 'unified' : taskAgentMode ? 'task_agent' : 'persona',
+              taskAgentRoutingOwned,
+              taskAgentRoutePending,
+              requireTaskExecution,
+              personaRenderOnly
+          })
+        : unifiedMode
         ? [
               resolveCodexNativeInstructions(model),
               '',
@@ -7045,6 +7070,7 @@ function buildLlmAgentDirectToolPrompt({
             toolOutputChars,
             messageHistoryMaxItems: persistentTaskAgentSession || !taskAgentMode ? 240 : 6,
             ephemeralDeveloperMessage: '',
+            contextSourceTurnId: turnId,
             suppressCurrentUserMessage
     });
     const runtimeEnvironmentProjection = persistentTaskAgentSession || persistentPersonaSession
@@ -7065,16 +7091,24 @@ function buildLlmAgentDirectToolPrompt({
         const latestFiles = [...activeContextManager.rawItems()].reverse()
             .map(parseResponseItemJson).find((value) => Array.isArray(value?.attached_files))?.attached_files;
         if (attachedFiles.length && canonicalJsonText(attachedFiles) !== canonicalJsonText(latestFiles)) {
-            activeContextManager.recordItems([responseMessage('developer', JSON.stringify({
-                type: 'context', attached_files: attachedFiles
-            }))]);
+            activeContextManager.recordItems([markContextSource(
+                responseMessage('developer', JSON.stringify({
+                    type: 'context', attached_files: attachedFiles
+                })),
+                'context_envelope',
+                { categories: ['attached_files'], turnId }
+            )]);
         }
         if (ephemeralDeveloperMessage) {
             const packet = { type: 'unified_turn_context', turn_id: turnId, text: ephemeralDeveloperMessage };
             const latest = [...activeContextManager.rawItems()].reverse().map(parseResponseItemJson)
                 .find((value) => value?.type === 'unified_turn_context');
             if (canonicalJsonText(packet) !== canonicalJsonText(latest)) {
-                activeContextManager.recordItems([responseMessage('developer', JSON.stringify(packet))]);
+                activeContextManager.recordItems([markContextSource(
+                    responseMessage('developer', JSON.stringify(packet)),
+                    'unified_turn_context',
+                    { turnId }
+                )]);
             }
         }
     }
@@ -7131,7 +7165,11 @@ function buildLlmAgentDirectToolPrompt({
         contextPackage = semanticCompaction.packageAfter;
     }
     const ephemeralDeveloperItem = !persistentTaskAgentSession && !unifiedMode
-        ? responseMessage('developer', ephemeralDeveloperMessage)
+        ? markContextSource(
+              responseMessage('developer', ephemeralDeveloperMessage),
+              'ephemeral_developer',
+              { turnId }
+          )
         : null;
     const input = [
         ...contextPackage.recentResponseItems,
@@ -9025,23 +9063,25 @@ class AILISAgentRunner {
                       }
                   }
                 : presented;
-            this.gateway.emitGatewayEvent?.('agent.message.completed', {
-                runId,
-                sessionId,
-                status: surfaced.status || result.status || '',
-                ok: surfaced.ok === true,
-                text: surfaced.displayText || surfaced.finalAnswer || '',
-                speechText: surfaced.speechText || '',
-                bubbleText: surfaced.bubbleText || '',
-                source: options.source || 'agent_final'
-            });
-            if (surfaced.surface) {
-                this.gateway.emitGatewayEvent?.('persona.surface', {
+            if (request?.context?.unifiedGatewayOwnsFinalization !== true) {
+                this.gateway.emitGatewayEvent?.('agent.message.completed', {
                     runId,
                     sessionId,
                     status: surfaced.status || result.status || '',
-                    surface: surfaced.surface
+                    ok: surfaced.ok === true,
+                    text: surfaced.displayText || surfaced.finalAnswer || '',
+                    speechText: surfaced.speechText || '',
+                    bubbleText: surfaced.bubbleText || '',
+                    source: options.source || 'agent_final'
                 });
+                if (surfaced.surface) {
+                    this.gateway.emitGatewayEvent?.('persona.surface', {
+                        runId,
+                        sessionId,
+                        status: surfaced.status || result.status || '',
+                        surface: surfaced.surface
+                    });
+                }
             }
             if (!runtimeStarted || !runtime) {
                 return surfaced;
@@ -9554,6 +9594,11 @@ class AILISAgentRunner {
             const pendingCompactionLevel = normalizeText(
                 directModelInputPrompt.contextPackage?.budgetReport?.level
             ).toLowerCase();
+            console.info('[AILIS Compaction Decision]', {
+                agentContextMode,
+                pendingCompactionLevel,
+                budgetReport: directModelInputPrompt.contextPackage?.budgetReport ?? null
+            });
             if (
                 ['task_agent', 'persona', 'unified'].includes(agentContextMode) &&
                 ['hard', 'stop'].includes(pendingCompactionLevel)
@@ -9563,6 +9608,7 @@ class AILISAgentRunner {
                 const providerCompaction = await compactDesktopLlmProvider(decisionSettings, {
                     instructions: directModelInputPrompt.instructions,
                     input: directModelInputPrompt.input,
+                    turnId: runId,
                     tools: directModelInputPrompt.tools || directToolSpecs,
                     parallel_tool_calls: parallelToolCalls,
                     // Use the same request overrides as ordinary decisions.
@@ -9577,6 +9623,17 @@ class AILISAgentRunner {
                     ),
                     timeoutMs: decisionTimeoutMs,
                     abortSignal
+                });
+                console.info('[AILIS Compaction Result]', {
+                    ok: providerCompaction?.ok ?? false,
+                    code: providerCompaction?.code ?? null,
+                    error: providerCompaction?.error ?? null,
+                    provider: providerCompaction?.provider ?? null,
+                    model: providerCompaction?.model ?? null,
+                    outputItemCount: providerCompaction?.outputItems?.length ?? 0,
+                    sourceInputItemCount: providerCompaction?.sourceInputItemCount ?? null,
+                    retainedInputItemCount: providerCompaction?.retainedInputItemCount ?? null,
+                    summaryChars: normalizeText(providerCompaction?.summary).length
                 });
                 if (providerCompaction?.ok === true || providerCompaction?.usage) {
                     ownLlmCostCalls.push({
@@ -9634,6 +9691,55 @@ class AILISAgentRunner {
                             opaque: !portableSemanticMemory
                         }
                     };
+                } else if (
+                    normalizeText(decisionSettings.provider).toLowerCase() === 'ollama' &&
+                    providerCompaction?.code === 'portable_compaction_required_input_exceeds_budget'
+                ) {
+                    const displayText = '当前 Ollama 的必要指令和最新请求本身超过了压缩输入预算。为避免丢失请求内容，本轮已停止，未发送后续模型请求；请查看逐项字节诊断并缩短过大的上下文后重试。';
+                    const budgetFailure = {
+                        code: providerCompaction.code,
+                        error: providerCompaction.error || '',
+                        details: providerCompaction.details || null
+                    };
+                    events.push({
+                        type: 'context_compaction_blocked',
+                        status: 'blocked',
+                        iteration,
+                        providerFailure: budgetFailure,
+                        ordinaryRequestSkipped: true
+                    });
+                    await appendRuntimeItem({
+                        type: 'agent.context_compaction',
+                        status: 'blocked',
+                        payload: {
+                            iteration,
+                            mode: 'ollama_required_input_budget',
+                            providerFailure: budgetFailure,
+                            ordinaryRequestSkipped: true
+                        }
+                    });
+                    return await finishRuntimeRun({
+                        ok: false,
+                        runId,
+                        sessionId,
+                        status: 'context_compaction_budget_exceeded',
+                        mode: 'task',
+                        planner: 'llm-agentic-executor',
+                        intent: 'context_compaction_budget_exceeded',
+                        executionRequired: stepResults.length > 0,
+                        durationMs: Date.now() - startedAt,
+                        message: currentTurnRequest,
+                        error: providerCompaction.error || displayText,
+                        displayText,
+                        speechText: displayText,
+                        plan: [],
+                        steps: stepResults,
+                        events,
+                        contextCompaction: budgetFailure
+                    }, {
+                        source: 'context_compaction_budget_exceeded',
+                        nextAction: '检查逐项字节诊断并缩短过大的上下文'
+                    });
                 } else {
                     directModelInputPrompt = buildLlmAgentDirectToolPrompt({
                         ...commonPromptArgs,
@@ -9653,6 +9759,13 @@ class AILISAgentRunner {
                     }
                 }
             }
+
+            console.info('[AILIS Post-Compaction Prompt]', {
+                messageCount: directModelInputPrompt.messages?.length ?? 0,
+                budgetReport: directModelInputPrompt.contextPackage?.budgetReport ?? null,
+                semanticCompaction: directModelInputPrompt.semanticCompaction ?? null
+            });
+
             runtimeEnvironmentNeedsRecording = false;
             modelInputContextManager = directModelInputPrompt.contextManager || modelInputContextManager;
             if (

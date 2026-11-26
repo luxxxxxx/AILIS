@@ -1,6 +1,7 @@
 'use strict';
 
 const { ResponseItem } = require('./ailis-response-model.cjs');
+const { markContextSource } = require('./ailis-context-sources.cjs');
 
 const OPEN = '<permissions instructions>';
 const CLOSE = '</permissions instructions>';
@@ -61,7 +62,10 @@ function buildPermissionsInstructionItem(context) {
         'Unspecified permissions, network policy, or administrator privileges must not be invented. Do not infer a read-only session merely because an escalation tool is absent. Respect actual tool denials and report their specific scope; do not generalize one denial into a global restriction.',
         CLOSE
     );
-    return ResponseItem.message({ role: 'developer', content: [{ type: 'input_text', text: sections.join('\n') }] });
+    return markContextSource(
+        ResponseItem.message({ role: 'developer', content: [{ type: 'input_text', text: sections.join('\n') }] }),
+        'permissions_snapshot'
+    );
 }
 
 function permissionText(item) {

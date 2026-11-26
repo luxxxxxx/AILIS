@@ -288,7 +288,7 @@
 
         .metrics {
             display: grid;
-            grid-template-columns: repeat(6, minmax(0, 1fr));
+            grid-template-columns: repeat(8, minmax(0, 1fr));
             gap: 10px;
             padding: 14px;
         }
@@ -345,6 +345,39 @@
             border-left-color: var(--green);
         }
 
+        .timeline-entry {
+            display: block;
+            padding: 10px 12px;
+            overflow: visible;
+        }
+
+        .timeline-summary {
+            cursor: pointer;
+            color: var(--text);
+            font-size: 12px;
+            font-weight: 800;
+            line-height: 1.6;
+            overflow-wrap: anywhere;
+        }
+
+        .timeline-summary:hover {
+            color: var(--blue);
+        }
+
+        .timeline-payload {
+            margin: 10px 0 0;
+            padding: 12px;
+            border: 1px solid var(--line);
+            border-radius: 10px;
+            background: rgba(2, 6, 23, 0.55);
+            color: #cbd5e1;
+            font-family: Consolas, monospace;
+            font-size: 11px;
+            line-height: 1.6;
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            word-break: break-word;
+        }       
         .round-workspace {
             min-height: 0;
             display: grid;
@@ -504,7 +537,7 @@
             }
 
             .metrics {
-                grid-template-columns: repeat(3, minmax(0, 1fr));
+                grid-template-columns: repeat(4, minmax(0, 1fr));
             }
         }
     </style>

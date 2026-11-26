@@ -48,6 +48,16 @@ async function fixture(t, { compactionFailure = '', longHistory = true, provider
             response.end(JSON.stringify({ error: { message: 'Synthetic compaction rejection' } }));
             return;
         }
+        if (request.url.endsWith('/api/chat')) {
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(JSON.stringify({
+                message: { role: 'assistant', content: compact ? memory : 'Ollama task complete.' },
+                prompt_eval_count: 200,
+                eval_count: 50,
+                done: true
+            }));
+            return;
+        }
         response.writeHead(200, { 'content-type': 'application/json' });
         if (request.url.endsWith('/responses')) {
             response.end(JSON.stringify({ output_text: compact ? memory : 'Inspection complete.',
@@ -202,6 +212,90 @@ for (const compactionFailure of ['http', 'invalid']) {
         assert.equal(f.requests[1].body.messages.some(x => String(x.content).includes('<ailis_semantic_compaction_request>')), false);
     });
 }
+
+test('Ollama required-context compaction overflow stops before sending a duplicate oversized request', async t => {
+    const f = await fixture(t, { longHistory: false, provider: 'ollama' });
+    f.context.llmSettings.contextWindowTokens = 8192;
+    f.context.contextSoftTokenLimit = 100;
+    f.context.contextHardTokenLimit = 200;
+    f.context.contextStopTokenLimit = 7000;
+    const oversizedInstructions = `REQUIRED_DEVELOPER_CONTEXT ${'preserve this host instruction '.repeat(1800)}`;
+    f.gateway.sessionContextStore.commitCheckpoint(sessionId, {
+        history_version: 2,
+        items: [
+            item('user', 'Inspect the repository read-only.'),
+            item('developer', oversizedInstructions)
+        ]
+    });
+
+    const result = await f.gateway.runAgent({ message: currentRequest, sessionId, context: f.context });
+
+    assert.equal(result.status, 'context_compaction_budget_exceeded');
+    assert.equal(result.ok, false);
+    assert.equal(f.requests.length, 0, 'neither the rejected compaction nor ordinary prompt should reach Ollama');
+    assert.equal(f.gateway.eventLog.filter(event => event.type === 'agent.message.completed').length, 1);
+    assert.equal(f.gateway.eventLog.filter(event => event.type === 'agent.run.finished').length, 1);
+    assert.match(result.displayText, /未发送后续模型请求/);
+    const blockedCompaction = result.events.find(event => event.type === 'context_compaction_blocked');
+    assert.equal(blockedCompaction.ordinaryRequestSkipped, true);
+    const candidates = result.contextCompaction.details.candidates;
+    const oversizedCandidate = candidates.find(candidate =>
+        candidate.type === 'message' && candidate.role === 'developer' && candidate.transformedUtf8Bytes > 50000
+    );
+    assert.ok(oversizedCandidate, 'the per-item diagnostics must identify the oversized developer context');
+    assert.equal(oversizedCandidate.retentionReason, 'unclassified_system_or_developer_preserved');
+});
+
+test('ordinary Ollama input overflow stops at provider preflight without transport retry', async t => {
+    const f = await fixture(t, { longHistory: false, provider: 'ollama' });
+    f.context.llmSettings.contextWindowTokens = 131072;
+    f.context.contextSoftTokenLimit = 200000;
+    f.context.contextHardTokenLimit = 200000;
+    f.context.contextStopTokenLimit = 200000;
+    f.gateway.sessionContextStore.commitCheckpoint(sessionId, {
+        history_version: 1,
+        items: [item('developer', `UNKNOWN_REQUIRED_CONTEXT ${'retain this unknown developer content '.repeat(11000)}`)]
+    });
+
+    const result = await f.gateway.runAgent({ message: currentRequest, sessionId, context: f.context });
+
+    assert.equal(result.status, 'context_budget_exceeded');
+    assert.equal(result.ok, false);
+    assert.equal(f.requests.length, 0, 'an oversized normal prompt must be rejected before the HTTP request');
+    assert.match(result.displayText, /Ollama 普通请求超过安全输入预算/);
+    assert.match(result.error, /not truncated or sent/i);
+});
+
+test('ordinary Ollama uses compact instructions and reports bytes separately from measured prompt tokens', async t => {
+    const f = await fixture(t, { longHistory: false, provider: 'ollama' });
+    f.context.llmSettings.contextWindowTokens = 8192;
+    const telemetry = { prompt: null, completion: null };
+    const originalInfo = console.info;
+    console.info = (label, details) => {
+        if (label === '[AILIS Ollama Prompt Stats]') telemetry.prompt = details;
+        if (label === '[AILIS Ollama Completion]') telemetry.completion = details;
+    };
+    let result;
+    try {
+        result = await f.gateway.runAgent({ message: currentRequest, sessionId, context: f.context });
+    } finally {
+        console.info = originalInfo;
+    }
+
+    assert.equal(result.status, 'completed');
+    assert.equal(f.requests.length, 1);
+    assert.equal(f.requests[0].compact, false);
+    const body = f.requests[0].body;
+    const serializedMessagesBytes = Buffer.byteLength(JSON.stringify(body.messages), 'utf8');
+    assert.ok(body.messages[0].content.includes('You are AILIS'));
+    assert.doesNotMatch(body.messages[0].content, /Working with the user|codex-gpt-5\.6|How to use skills/);
+    assert.equal(telemetry.prompt.request_kind, 'normal');
+    assert.equal(telemetry.prompt.instructions_bytes, Buffer.byteLength(body.messages[0].content, 'utf8'));
+    assert.equal(telemetry.prompt.total_bytes, serializedMessagesBytes);
+    assert.equal(telemetry.completion.messages_bytes, serializedMessagesBytes);
+    assert.equal(telemetry.completion.prompt_eval_count, 200);
+    assert.equal(result.usage.promptTokens, 200);
+});
 
 test('unified soft budget does not call the compaction model', async t => {
     const f = await fixture(t, { longHistory: false });

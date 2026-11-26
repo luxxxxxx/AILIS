@@ -4,6 +4,7 @@ import { after, before, describe, it } from 'node:test';
 import { createRequire } from 'node:module';
 
 const require = createRequire(import.meta.url);
+const { markContextSource } = require('../electron/ailis-context-sources.cjs');
 const {
     buildAnthropicMessagesUrl,
     buildChatCompletionsUrl,
@@ -719,20 +720,38 @@ describe('desktop LLM provider', () => {
             buildOllamaChatUrl('http://127.0.0.1:11434/api'),
             'http://127.0.0.1:11434/api/chat'
         );
-        const result = await callDesktopLlmProvider({
-            provider: 'ollama',
-            baseUrl: serverUrl,
-            model: 'llama3.2',
-            contextWindowTokens: 8192,
-            timeoutMs: 5000
-        }, {
-            messages: [
-                { role: 'system', content: 'persona' },
-                { role: 'user', content: '你好' }
-            ],
-            temperature: 0.3
+        const promptStats = [];
+        const completionStats = [];
+        const originalInfo = console.info;
+        console.info = (label, details) => {
+            if (label === '[AILIS Ollama Prompt Stats]') promptStats.push(details);
+            if (label === '[AILIS Ollama Completion]') completionStats.push(details);
+        };
+        let result;
+        try {
+            result = await callDesktopLlmProvider({
+                provider: 'ollama',
+                baseUrl: serverUrl,
+                model: 'llama3.2',
+                contextWindowTokens: 8192,
+                timeoutMs: 5000
+            }, {
+                messages: [
+                    { role: 'system', content: 'persona' },
+                    { role: 'user', content: '你好' }
+                ],
+                temperature: 0.3
+            });
+        } finally {
+            console.info = originalInfo;
+        }
+        assert.deepEqual(result.usage, {
+            promptTokens: 3,
+            completionTokens: 4,
+            totalTokens: 7,
+            prompt_eval_count: 3,
+            eval_count: 4
         });
-
         assert.equal(result.ok, true);
         assert.equal(result.provider, 'ollama');
         assert.equal(result.content, '本地 Ollama OK');
@@ -745,8 +764,42 @@ describe('desktop LLM provider', () => {
             { role: 'system', content: 'persona' },
             { role: 'user', content: '你好' }
         ]);
+        assert.equal(promptStats.length, 1);
+        assert.equal(promptStats[0].request_kind, 'normal');
+        assert.equal(promptStats[0].total_bytes, Buffer.byteLength(JSON.stringify(receivedRequest.body.messages), 'utf8'));
+        assert.equal(promptStats[0].budget.budgetLimitBytes, 20736);
+        assert.equal(completionStats[0].prompt_eval_count, 3);
         assert.equal(receivedRequest.body.options.temperature, 0.3);
         assert.equal(receivedRequest.body.options.num_ctx, 8192);
+    });
+
+    it('checks the final converted Ollama normal request budget and refuses without truncating or sending', async () => {
+        const requestCountBefore = receivedRequests.length;
+        const latestRequest = 'Keep this current request whole.';
+        const result = await callDesktopLlmProvider({
+            provider: 'ollama',
+            baseUrl: serverUrl,
+            model: 'qwen3.5:4b',
+            contextWindowTokens: 1024,
+            timeoutMs: 5000
+        }, {
+            instructions: 'I'.repeat(2400),
+            input: [{
+                type: 'message',
+                role: 'user',
+                content: [{ type: 'input_text', text: latestRequest }]
+            }],
+            maxTokens: 128
+        });
+
+        assert.equal(result.ok, false);
+        assert.equal(result.code, 'ollama_input_budget_exceeded');
+        assert.equal(result.status, 'context_budget_exceeded');
+        assert.match(result.error, /not truncated or sent/i);
+        assert.equal(result.details.request_kind, 'normal');
+        assert.equal(result.details.instructions_bytes, 2400);
+        assert.ok(result.details.total_bytes > result.details.budget.budgetLimitBytes);
+        assert.equal(receivedRequests.length, requestCountBefore);
     });
 
     it('limits Ollama output when maxTokens or max_tokens is provided', async () => {
@@ -999,6 +1052,38 @@ describe('desktop LLM provider', () => {
         assert.deepEqual(result.outputItems.at(-1), originalInput[0]);
     });
 
+    it('strips private context-source metadata from non-Ollama Responses compaction wire items', async () => {
+        const taggedMemory = markContextSource({
+            type: 'message',
+            role: 'developer',
+            content: [{ type: 'input_text', text: 'Keep current memory.' }]
+        }, 'memory_snapshot', { version: 3 });
+        const latestUser = {
+            type: 'message',
+            role: 'user',
+            content: [{ type: 'input_text', text: 'Continue the task.' }]
+        };
+        const result = await compactDesktopLlmProvider({
+            provider: 'openai-responses',
+            baseUrl: `${serverUrl}/v1`,
+            apiKey: 'openai-test-key',
+            model: 'gpt-demo',
+            timeoutMs: 5000
+        }, {
+            instructions: 'unchanged OpenAI instructions',
+            input: [taggedMemory, latestUser]
+        });
+
+        assert.equal(result.ok, true);
+        assert.equal(receivedRequest.body.instructions, 'unchanged OpenAI instructions');
+        assert.deepEqual(receivedRequest.body.input[0], {
+            type: 'message',
+            role: 'developer',
+            content: [{ type: 'input_text', text: 'Keep current memory.' }]
+        });
+        assert.doesNotMatch(JSON.stringify(receivedRequest.body.input), /ailis_context_source/);
+    });
+
     it('runs the same portable semantic compaction flow through DeepSeek chat completions', async () => {
         const result = await compactDesktopLlmProvider({
             provider: 'deepseek',
@@ -1042,6 +1127,239 @@ describe('desktop LLM provider', () => {
         assert.equal(result.providerMessage.transport, 'portable_semantic_summary');
         assert.match(JSON.stringify(result.outputItems[0]), /Apply the pending change/);
         assert.match(JSON.stringify(result.outputItems.at(-1)), /Keep this exact current request/);
+    });
+
+    it('budgets Ollama portable compaction history while preserving the complete latest request', async () => {
+        const latestRequest = 'Keep this exact current request: do not truncate this sentence or its ending.';
+        const budgetLogs = [];
+        const promptStatsLogs = [];
+        const completionLogs = [];
+        const originalInfo = console.info;
+        console.info = (label, details) => {
+            if (label === '[AILIS Ollama Portable Compaction Budget]') {
+                budgetLogs.push(details);
+            } else if (label === '[AILIS Ollama Prompt Stats]') {
+                promptStatsLogs.push(details);
+            } else if (label === '[AILIS Ollama Completion]') {
+                completionLogs.push(details);
+            }
+        };
+        let result;
+        try {
+            result = await compactDesktopLlmProvider({
+                provider: 'ollama',
+                baseUrl: serverUrl,
+                model: 'qwen3.5:4b',
+                timeoutMs: 5000,
+                contextWindowTokens: 200000
+            }, {
+                instructions: 'Stable task instructions.',
+                maxTokens: 2048,
+                input: [
+                    ...Array.from({ length: 10 }, (_, index) => ({
+                        type: 'message',
+                        role: 'user',
+                        content: [{ type: 'input_text', text: `Old task history ${index}: ${'x'.repeat(3000)}` }]
+                    })),
+                    {
+                        type: 'message',
+                        role: 'user',
+                        content: [{ type: 'input_text', text: latestRequest }]
+                    }
+                ]
+            });
+        } finally {
+            console.info = originalInfo;
+        }
+
+        assert.equal(result.ok, true);
+        const sentMessages = receivedRequest.body.messages;
+        assert.equal(budgetLogs.length, 1);
+        assert.equal(budgetLogs[0].budgetLimitBytes, 11520);
+        assert.ok(budgetLogs[0].calculatedInputByteBudget > 11520);
+        assert.equal(promptStatsLogs.length, 1);
+        assert.equal(promptStatsLogs[0].instructions_bytes, Buffer.byteLength(
+            require('../electron/ailis-ollama-instructions.cjs').OLLAMA_PORTABLE_COMPACTION_INSTRUCTIONS,
+            'utf8'
+        ));
+        assert.equal(
+            budgetLogs[0].estimatedInputBytes,
+            Buffer.byteLength(JSON.stringify(sentMessages), 'utf8')
+        );
+        assert.equal(promptStatsLogs[0].request_kind, 'portable_compaction');
+        assert.equal(promptStatsLogs[0].total_bytes, budgetLogs[0].estimatedInputBytes);
+        assert.equal(completionLogs[0].prompt_eval_count, 3);
+        assert.equal(result.usage.promptTokens, 3);
+        const sentText = sentMessages.map((message) => message.content).join('\n');
+        assert.ok(sentText.includes(latestRequest));
+        assert.ok(sentText.includes('[AILIS compaction: older task history omitted'));
+        assert.ok(sentMessages.length < 13);
+        assert.ok(result.outputItems.length === 2);
+        assert.equal(result.outputItems.at(-1).content[0].text, latestRequest);
+    });
+
+    it('keeps Ollama portable compaction tool calls only with their matching outputs', async () => {
+        const result = await compactDesktopLlmProvider({
+            provider: 'ollama',
+            baseUrl: serverUrl,
+            model: 'qwen3.5:4b',
+            timeoutMs: 5000,
+            contextWindowTokens: 8192
+        }, {
+            instructions: 'Stable task instructions.',
+            maxTokens: 2048,
+            input: [
+                {
+                    type: 'message',
+                    role: 'assistant',
+                    content: [{ type: 'input_text', text: `Old history ${'z'.repeat(30000)}` }]
+                },
+                {
+                    type: 'function_call',
+                    call_id: 'call-ollama-pair',
+                    name: 'inspect_file',
+                    arguments: '{"path":"source.txt"}'
+                },
+                {
+                    type: 'function_call_output',
+                    call_id: 'call-ollama-pair',
+                    output: 'verified source contents'
+                },
+                {
+                    type: 'function_call',
+                    call_id: 'call-ollama-orphan',
+                    name: 'orphan_call_must_not_appear',
+                    arguments: '{}'
+                },
+                {
+                    type: 'function_call_output',
+                    call_id: 'orphan-output',
+                    output: 'orphan result must not appear'
+                },
+                {
+                    type: 'message',
+                    role: 'user',
+                    content: [{ type: 'input_text', text: 'Continue from the verified file contents.' }]
+                }
+            ]
+        });
+
+        assert.equal(result.ok, true);
+        const sentText = receivedRequest.body.messages.map((message) => message.content).join('\n');
+        assert.match(sentText, /Previous tool call \(call-ollama-pair\): inspect_file/);
+        assert.match(sentText, /verified source contents/);
+        assert.doesNotMatch(sentText, /orphan_call_must_not_appear|orphan result must not appear/);
+        assert.ok(receivedRequest.body.messages.every((message) => !message.tool_calls));
+    });
+
+    it('retains the latest tagged snapshots and unknown developer items while omitting stale known snapshots', async () => {
+        const item = (role, text) => ({
+            type: 'message',
+            role,
+            content: [{ type: 'input_text', text }]
+        });
+        const checkpoint = (text) => markContextSource(item('developer', text), 'session_checkpoint', {
+            schema: 'ailis.session_context_checkpoint.v2',
+            valid: true
+        });
+        const input = [
+            item('developer', '<permissions instructions>\nLEGACY_OLD_PERMISSION\n</permissions instructions>'),
+            markContextSource(item('developer', 'OLD_PERMISSION_SNAPSHOT'), 'permissions_snapshot'),
+            markContextSource(item('developer', 'CURRENT_PERMISSION_SNAPSHOT'), 'permissions_snapshot'),
+            item('developer', JSON.stringify({ type: 'runtime_environment', runtime_environment: { marker: 'LEGACY_OLD_RUNTIME' } })),
+            markContextSource(item('developer', 'OLD_RUNTIME_SNAPSHOT'), 'runtime_environment_snapshot'),
+            markContextSource(item('developer', 'CURRENT_RUNTIME_SNAPSHOT'), 'runtime_environment_snapshot'),
+            item('developer', '<memory_context>LEGACY_OLD_MEMORY</memory_context>'),
+            markContextSource(item('developer', 'OLD_MEMORY_SNAPSHOT'), 'memory_snapshot'),
+            markContextSource(item('developer', 'CURRENT_MEMORY_SNAPSHOT'), 'memory_snapshot'),
+            item('developer', JSON.stringify({ type: 'context', attached_files: [{ name: 'legacy-stale.txt' }] })),
+            markContextSource(item('developer', JSON.stringify({ type: 'context', attached_files: [{ name: 'stale.txt' }] })),
+                'context_envelope', { categories: ['attached_files'], turnId: 'old-turn' }),
+            markContextSource(item('developer', JSON.stringify({ type: 'context', attached_files: [{ name: 'current.txt' }] })),
+                'context_envelope', { categories: ['attached_files'], turnId: 'current-turn' }),
+            item('developer', '<ailis_session_checkpoint>{"schema":"ailis.session_context_checkpoint.v2","legacy":"LEGACY_OLD_CHECKPOINT"}</ailis_session_checkpoint>'),
+            checkpoint('OLD_VALID_CHECKPOINT'),
+            checkpoint('CURRENT_VALID_CHECKPOINT'),
+            item('developer', JSON.stringify({ type: 'unified_turn_context', turn_id: 'legacy-old-turn', text: 'LEGACY_STALE_TURN_PACKET' })),
+            markContextSource(item('developer', JSON.stringify({ type: 'unified_turn_context', turn_id: 'old-turn', text: 'STALE_TURN_PACKET' })),
+                'unified_turn_context', { turnId: 'old-turn' }),
+            markContextSource(item('developer', JSON.stringify({ type: 'unified_turn_context', turn_id: 'current-turn', text: 'CURRENT_TURN_PACKET' })),
+                'unified_turn_context', { turnId: 'current-turn' }),
+            item('developer', `UNCLASSIFIED_DEVELOPER_MUST_REMAIN ${'unknown-context '.repeat(180)}`),
+            {
+                type: 'function_call',
+                call_id: 'source-pair-call',
+                name: 'read_file',
+                arguments: '{"path":"current.txt"}'
+            },
+            {
+                type: 'function_call_output',
+                call_id: 'source-pair-call',
+                output: 'CURRENT_TOOL_OUTPUT'
+            },
+            item('user', 'CURRENT_USER_REQUEST_MUST_REMAIN')
+        ];
+        const result = await compactDesktopLlmProvider({
+            provider: 'ollama',
+            baseUrl: serverUrl,
+            model: 'qwen3.5:4b',
+            contextWindowTokens: 8192,
+            timeoutMs: 5000
+        }, {
+            input,
+            turnId: 'current-turn',
+            maxTokens: 2048
+        });
+
+        assert.equal(result.ok, true);
+        const sentText = receivedRequest.body.messages.map(message => message.content).join('\n');
+        for (const omitted of ['LEGACY_OLD_PERMISSION', 'OLD_PERMISSION_SNAPSHOT', 'OLD_RUNTIME_SNAPSHOT',
+            'LEGACY_OLD_RUNTIME', 'LEGACY_OLD_MEMORY', 'OLD_MEMORY_SNAPSHOT',
+            'LEGACY_OLD_CHECKPOINT', 'OLD_VALID_CHECKPOINT',
+            'LEGACY_STALE_TURN_PACKET', 'STALE_TURN_PACKET']) {
+            assert.doesNotMatch(sentText, new RegExp(omitted));
+        }
+        assert.doesNotMatch(sentText, /"name":"stale\.txt"/);
+        for (const retained of ['CURRENT_PERMISSION_SNAPSHOT', 'CURRENT_RUNTIME_SNAPSHOT', 'CURRENT_MEMORY_SNAPSHOT',
+            'current.txt', 'CURRENT_VALID_CHECKPOINT', 'CURRENT_TURN_PACKET',
+            'legacy-stale.txt',
+            'UNCLASSIFIED_DEVELOPER_MUST_REMAIN', 'CURRENT_TOOL_OUTPUT', 'CURRENT_USER_REQUEST_MUST_REMAIN']) {
+            assert.ok(sentText.includes(retained), `${retained} must remain in the compaction input`);
+        }
+    });
+
+    it('fails Ollama portable compaction instead of truncating an over-budget latest request', async () => {
+        const latestRequest = `Do not truncate this request: ${'important '.repeat(12000)}END_OF_REQUEST`;
+        const requestCountBefore = receivedRequests.length;
+        const result = await compactDesktopLlmProvider({
+            provider: 'ollama',
+            baseUrl: serverUrl,
+            model: 'qwen3.5:4b',
+            timeoutMs: 5000,
+            contextWindowTokens: 8192
+        }, {
+            instructions: 'Stable task instructions.',
+            maxTokens: 2048,
+            input: [{
+                type: 'message',
+                role: 'user',
+                content: [{ type: 'input_text', text: latestRequest }]
+            }]
+        });
+
+        assert.equal(result.ok, false);
+        assert.equal(result.code, 'portable_compaction_required_input_exceeds_budget');
+        assert.match(result.error, /latest request was not truncated/i);
+        assert.ok(result.details.estimatedInputBytes > result.details.budgetLimitBytes);
+        const instructionDiagnostic = result.details.candidates.find((candidate) => candidate.type === 'instructions');
+        const latestUserDiagnostic = result.details.candidates.find((candidate) => candidate.index === 0);
+        assert.equal(instructionDiagnostic.role, 'system');
+        assert.ok(instructionDiagnostic.transformedUtf8Bytes > 0);
+        assert.equal(latestUserDiagnostic.role, 'user');
+        assert.equal(latestUserDiagnostic.retained, true);
+        assert.equal(latestUserDiagnostic.retentionReason, 'latest_user_request');
+        assert.ok(latestUserDiagnostic.transformedUtf8Bytes > result.details.budgetLimitBytes);
+        assert.equal(receivedRequests.length, requestCountBefore);
     });
 
     it('can explicitly request OpenAI native opaque compaction as an optional optimization', async () => {

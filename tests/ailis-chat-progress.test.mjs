@@ -445,6 +445,43 @@ test('chat progress bridge surfaces final message completion text', () => {
     assert.equal(outputs[0].agentProgressFinal, true);
 });
 
+test('chat progress bridge emits one final bubble when completion and run-finished events match', () => {
+    const fake = createFakeGateway();
+    const outputs = [];
+    const finished = [];
+    createGatewayProgressBridge({
+        gateway: fake.gateway,
+        sessionId: 'main',
+        onProgress: (payload) => outputs.push(payload),
+        onRunFinished: (payload) => finished.push(payload)
+    });
+
+    fake.emit({
+        type: 'agent.run.started',
+        payload: { runId: 'run-duplicate-final', sessionId: 'main' }
+    });
+    fake.emit({
+        type: 'agent.message.completed',
+        payload: {
+            runId: 'run-duplicate-final',
+            sessionId: 'main',
+            text: '模型接口调用失败，输入超过上下文预算。'
+        }
+    });
+    fake.emit({
+        type: 'agent.run.finished',
+        payload: {
+            runId: 'run-duplicate-final',
+            sessionId: 'main',
+            status: 'failed',
+            displayText: '模型接口调用失败，输入超过上下文预算。'
+        }
+    });
+
+    assert.equal(outputs.length, 1);
+    assert.equal(finished.length, 1);
+});
+
 test('chat progress bridge surfaces runtime final text even when final event has no run id', () => {
     const fake = createFakeGateway();
     const outputs = [];

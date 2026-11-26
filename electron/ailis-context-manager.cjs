@@ -11,11 +11,13 @@ const {
     isOutputItem,
     responseItemOutputToText
 } = require('./ailis-response-model.cjs');
+const { markContextSource } = require('./ailis-context-sources.cjs');
 const {
     approxTokenCount,
     buildContextBudgetReport,
     summarizeForModel
 } = require('./ailis-runtime-budget.cjs');
+const { stripContextSourceMetadata } = require('./ailis-context-sources.cjs');
 
 const DEFAULT_TOOL_OUTPUT_CHARS = 24000;
 const DEFAULT_MAX_INPUT_IMAGES = 8;
@@ -473,7 +475,7 @@ class ContextManager {
             taskState: options.taskState || null,
             referenceContextItem: this.reference_context_item,
             tokenInfo: this.token_info,
-            recentResponseItems: this.items,
+            recentResponseItems: this.items.map(stripContextSourceMetadata),
             toolSummary: options.toolSummary || null,
             toolSchemas: options.toolSchemas || options.tools || null,
             availableOutputRefs: collectAvailableOutputRefs(this.items)
@@ -609,7 +611,7 @@ class ContextManager {
                   droppedItemsManifest: packageBefore.droppedItemsManifest,
                   instruction: 'Continue the same task from this checkpoint. Do not repeat completed work. Use the preserved original task and constraints as the authority.'
               };
-        const checkpointMessage = ResponseItem.message({
+        const checkpointMessage = markContextSource(ResponseItem.message({
             role: persistentTaskAgentSession ? 'developer' : 'user',
             content: [{
                 type: 'input_text',
@@ -617,6 +619,9 @@ class ContextManager {
                     ? `<ailis_session_checkpoint>\n${JSON.stringify(checkpoint)}\n</ailis_session_checkpoint>`
                     : `<ailis_context_checkpoint>\n${JSON.stringify(checkpoint)}\n</ailis_context_checkpoint>`
             }]
+        }), 'session_checkpoint', {
+            schema: persistentTaskAgentSession ? 'ailis.session_context_checkpoint.v2' : 'ailis.semantic_context_checkpoint.v1',
+            valid: true
         });
         const recentPairs = collectRecentCallOutputPairs(
             packageBefore.recentResponseItems,

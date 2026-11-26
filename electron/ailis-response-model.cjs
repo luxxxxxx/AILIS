@@ -1,5 +1,7 @@
 'use strict';
 
+const { stripContextSourceMetadata } = require('./ailis-context-sources.cjs');
+
 const MESSAGE_PHASE = Object.freeze({
     COMMENTARY: 'commentary',
     FINAL_ANSWER: 'final_answer'
@@ -375,7 +377,7 @@ function responseItemOutputToText(item = {}) {
 }
 
 function responseItemToWireItem(item = {}) {
-    const cloned = cloneJson(item);
+    const cloned = stripContextSourceMetadata(cloneJson(item));
     if (!cloned || typeof cloned !== 'object') {
         return cloned;
     }

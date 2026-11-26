@@ -249,6 +249,7 @@ export function createGatewayProgressBridge({ gateway, sessionId, onProgress, on
         visibleStepCount: 0,
         totalSteps: 0,
         lastText: '',
+        lastFinalText: '',
         lastEmitAt: 0
     };
     const pushFrame = (frame, { force = false } = {}) => {
@@ -278,6 +279,7 @@ export function createGatewayProgressBridge({ gateway, sessionId, onProgress, on
                 return;
             }
             state.runId = normalizeText(payload.runId);
+            state.lastFinalText = '';
             onRunStarted?.({
                 runId: state.runId,
                 sessionId: normalizeText(payload.sessionId),
@@ -294,7 +296,8 @@ export function createGatewayProgressBridge({ gateway, sessionId, onProgress, on
         }
         if (type === 'agent.run.finished' || type === 'agent.run.interrupted' || type === 'agent.final') {
             const finalText = normalizeMarkdownSource(payload.displayText || payload.text || payload.summary || payload.error || '');
-            if (finalText) {
+            if (finalText && finalText !== state.lastFinalText) {
+                state.lastFinalText = finalText;
                 onProgress(toAssistantPayload(finalText, {
                     speechText: payload.speechText || payload.speech_text || finalText,
                     bubbleText: payload.bubbleText || payload.bubble_text || '',
@@ -314,7 +317,8 @@ export function createGatewayProgressBridge({ gateway, sessionId, onProgress, on
                 return;
             }
             const finalText = normalizeMarkdownSource(payload.text || payload.displayText || payload.summary || '');
-            if (finalText) {
+            if (finalText && finalText !== state.lastFinalText) {
+                state.lastFinalText = finalText;
                 onProgress(toAssistantPayload(finalText, {
                     speechText: payload.speechText || payload.speech_text || finalText,
                     bubbleText: payload.bubbleText || payload.bubble_text || '',
