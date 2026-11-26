@@ -723,6 +723,7 @@ describe('desktop LLM provider', () => {
             provider: 'ollama',
             baseUrl: serverUrl,
             model: 'llama3.2',
+            contextWindowTokens: 8192,
             timeoutMs: 5000
         }, {
             messages: [
@@ -745,6 +746,7 @@ describe('desktop LLM provider', () => {
             { role: 'user', content: '你好' }
         ]);
         assert.equal(receivedRequest.body.options.temperature, 0.3);
+        assert.equal(receivedRequest.body.options.num_ctx, 8192);
     });
 
     it('limits Ollama output when maxTokens or max_tokens is provided', async () => {

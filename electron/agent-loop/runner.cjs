@@ -1354,12 +1354,31 @@ function resolveModelContextWindowTokens(settings = {}, requestContext = {}) {
     if (configured > 0) {
         return bounded(configured, 'provider_or_model_configuration');
     }
+
+    const provider = normalizeText(requestContext.provider || settings.provider).toLowerCase();
+
+    if (provider === 'ollama') {
+        const ollamaEnvironmentValue = firstPositiveNumber([
+            process.env.AILIS_OLLAMA_CONTEXT_WINDOW_TOKENS,
+            process.env.OLLAMA_CONTEXT_LENGTH
+        ]);
+
+        if (ollamaEnvironmentValue > 0) {
+            return bounded(ollamaEnvironmentValue, 'ollama_environment_configuration');
+        }
+    }
+
     const environmentValue = firstPositiveNumber([
         process.env.AILIS_LLM_CONTEXT_WINDOW_TOKENS,
         process.env.AILIS_AGENT_CONTEXT_WINDOW_TOKENS
     ]);
+
     if (environmentValue > 0) {
         return bounded(environmentValue, 'environment_configuration');
+    }
+
+    if (provider === 'ollama') {
+        return bounded(4096, 'ollama_conservative_runtime_fallback');
     }
     const builtInProfile = resolveBuiltInContextBudgetProfile(settings, requestContext);
     if (builtInProfile) {
@@ -1370,18 +1389,38 @@ function resolveModelContextWindowTokens(settings = {}, requestContext = {}) {
 
 function buildAgentContextBudgetConfig(settings = {}, requestContext = {}, tokenInfo = null) {
     // Checkpoint window values describe an old budget, not current model capabilities.
+
     const contextWindow = resolveModelContextWindowTokens(settings, requestContext);
+    const isOllama = normalizeText(
+        requestContext.provider || settings.provider
+    ).toLowerCase() === 'ollama';
+
+    const configuredReservedOutputTokens = firstPositiveNumber([
+        requestContext.reservedOutputTokens,
+        requestContext.reserved_output_tokens,
+        settings.reservedOutputTokens,
+        settings.reserved_output_tokens,
+        settings.maxOutputTokens,
+        settings.max_tokens
+    ], isOllama
+        ? Math.max(1, Math.min(
+            1024,
+            Math.floor(contextWindow.tokens * 0.125),
+            Math.max(1, Math.floor(contextWindow.tokens / 4))
+        ))
+        : 4096);
+
+    const reservedOutputTokens = isOllama
+        ? Math.min(
+            configuredReservedOutputTokens,
+            Math.max(1, Math.floor(contextWindow.tokens / 4)),
+            Math.max(1, contextWindow.tokens - 1)
+        )
+        : configuredReservedOutputTokens;
+
     return {
         inputLimitTokens: contextWindow.tokens,
-        reservedOutputTokens: firstPositiveNumber([
-            requestContext.reservedOutputTokens,
-            requestContext.reserved_output_tokens,
-            settings.reservedOutputTokens,
-            settings.reserved_output_tokens,
-            settings.maxOutputTokens,
-            settings.max_tokens
-        ], 4096),
-        // Instructions and schemas are measured explicitly in the context package.
+        reservedOutputTokens,
         systemReserveTokens: 0,
         softRatio: Number(requestContext.contextSoftRatio ?? settings.contextSoftRatio ?? DEFAULT_CONTEXT_SOFT_RATIO),
         hardRatio: Number(requestContext.contextHardRatio ?? settings.contextHardRatio ?? DEFAULT_CONTEXT_HARD_RATIO),
@@ -9398,6 +9437,12 @@ class AILISAgentRunner {
                 requestContext,
                 modelInputContextManager?.tokenInfo?.()
             );
+
+            // Keep Ollama's actual context window aligned with the Agent Loop budget.
+            if (normalizeText(decisionSettings.provider).toLowerCase() === 'ollama') {
+                decisionSettings.contextWindowTokens = contextBudgetConfig.inputLimitTokens;
+            }
+
             const turnContext = buildAilisTurnContext({
                 runId,
                 sessionId,

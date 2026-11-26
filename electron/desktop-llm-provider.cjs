@@ -1031,7 +1031,8 @@ function getResolvedSettings(settings = {}) {
         apiKey: normalizeString(settings.apiKey),
         model: normalizeString(settings.model || getDefaultProviderModel(provider)),
         timeoutMs: normalizeTimeoutMs(settings.timeoutMs),
-        temperature: normalizeTemperature(settings.temperature)
+        temperature: normalizeTemperature(settings.temperature),
+        contextWindowTokens: settings.contextWindowTokens
     };
 }
 
@@ -1638,7 +1639,15 @@ function normalizeOllamaNumPredict(value) {
     }
     return Math.max(1, Math.min(8192, Math.floor(numeric)));
 }
+function normalizeOllamaNumCtx(value) {
+    const numeric = Number(value);
 
+    if (!Number.isFinite(numeric) || numeric <= 0) {
+        return null;
+    }
+
+    return Math.max(1, Math.min(1048576, Math.floor(numeric)));
+}
 async function callOllama(settings, payload, messages) {
     const invalid = validateProviderInput(settings, messages);
     if (invalid) {
@@ -1664,6 +1673,18 @@ async function callOllama(settings, payload, messages) {
     );
     if (numPredict) {
         body.options.num_predict = numPredict;
+    }
+    const numCtx = normalizeOllamaNumCtx(
+        payload.numCtx ??
+            payload.num_ctx ??
+            payload.contextWindowTokens ??
+            payload.context_window_tokens ??
+            settings.contextWindowTokens ??
+            settings.context_window_tokens
+    );
+
+    if (numCtx) {
+        body.options.num_ctx = numCtx;
     }
     if (shouldRequestJson(payload)) {
         body.format = 'json';

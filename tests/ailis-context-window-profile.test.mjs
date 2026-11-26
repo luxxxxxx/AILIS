@@ -16,7 +16,8 @@ const environment = [
     'AILIS_LLM_CONTEXT_WINDOW_TOKENS', 'AILIS_AGENT_CONTEXT_WINDOW_TOKENS',
     'AILIS_LLM_CONTEXT_SOFT_TOKEN_LIMIT', 'AILIS_AGENT_CONTEXT_SOFT_TOKEN_LIMIT',
     'AILIS_LLM_AUTO_COMPACT_TOKEN_LIMIT', 'AILIS_AGENT_AUTO_COMPACT_TOKEN_LIMIT',
-    'AILIS_LLM_EMERGENCY_CONTEXT_TOKEN_LIMIT', 'AILIS_AGENT_EMERGENCY_CONTEXT_TOKEN_LIMIT'
+    'AILIS_LLM_EMERGENCY_CONTEXT_TOKEN_LIMIT', 'AILIS_AGENT_EMERGENCY_CONTEXT_TOKEN_LIMIT',
+    'AILIS_OLLAMA_CONTEXT_WINDOW_TOKENS', 'OLLAMA_CONTEXT_LENGTH'
 ];
 
 test.beforeEach(t => {
@@ -65,6 +66,46 @@ test('request, settings, provider metadata, environment and model defaults retai
     delete process.env.AILIS_LLM_CONTEXT_WINDOW_TOKENS;
     assert.equal(report({ model: 'gpt-6-luna' }).inputLimitTokens, 512000);
     assert.equal(report({ model_context_window: 128000 }).inputLimitTokens, 128000);
+});
+
+test('Ollama uses a conservative context window and proportional output reserve', () => {
+    const fallback = report({ provider: 'ollama' });
+
+    assert.equal(fallback.inputLimitTokens, 4096);
+    assert.equal(fallback.effectiveInputLimitTokens, 3584);
+    assert.equal(fallback.reservedOutputTokens, 512);
+
+    const explicit = report({
+        provider: 'ollama',
+        contextWindowTokens: 8192
+    });
+
+    assert.equal(explicit.inputLimitTokens, 8192);
+    assert.equal(explicit.reservedOutputTokens, 1024);
+
+    const oversizedReserve = report({
+        provider: 'ollama',
+        contextWindowTokens: 4096,
+        reservedOutputTokens: 2048
+    });
+
+    assert.equal(oversizedReserve.reservedOutputTokens, 1024);
+    assert.equal(oversizedReserve.effectiveInputLimitTokens, 3072);
+
+    process.env.AILIS_OLLAMA_CONTEXT_WINDOW_TOKENS = '16384';
+    process.env.OLLAMA_CONTEXT_LENGTH = '32768';
+    process.env.AILIS_LLM_CONTEXT_WINDOW_TOKENS = '65536';
+
+    assert.equal(report({ provider: 'ollama' }).inputLimitTokens, 16384);
+
+    delete process.env.AILIS_OLLAMA_CONTEXT_WINDOW_TOKENS;
+
+    assert.equal(report({ provider: 'ollama' }).inputLimitTokens, 32768);
+
+    delete process.env.OLLAMA_CONTEXT_LENGTH;
+
+    assert.equal(report({ provider: 'ollama' }).inputLimitTokens, 65536);
+    assert.equal(report({ provider: 'openai-responses' }).inputLimitTokens, 65536);
 });
 
 test('provider-declared maximum caps both model defaults and explicit larger windows', () => {
